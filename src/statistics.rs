@@ -271,7 +271,7 @@ impl TempStatistics {
         match result {
             CharacterResult::Deleted(state) => {
                 self.counters.deletes += 1;
-                if matches!(state, State::Correct | State::Corrected) {
+                if matches!(state, State::Correct(_) | State::Corrected(_)) {
                     self.counters.wrong_deletes += 1
                 }
             }
@@ -280,11 +280,11 @@ impl TempStatistics {
                 self.counters.adds += 1;
                 *self.counters.char_errors.entry(char).or_insert(0) += 1;
             }
-            CharacterResult::Corrected => {
+            CharacterResult::Corrected(_) => {
                 self.counters.corrections += 1;
                 self.counters.adds += 1;
             }
-            CharacterResult::Correct => {
+            CharacterResult::Correct(_) => {
                 self.counters.corrects += 1;
                 self.counters.adds += 1;
             }
@@ -364,7 +364,7 @@ mod tests {
         // Type 'h' correctly (position=1)
         temp_stats.update(
             'h',
-            CharacterResult::Correct,
+            CharacterResult::Correct(None),
             1,
             Duration::from_secs(0),
             &config,
@@ -373,7 +373,7 @@ mod tests {
         // Type 'e' correctly (position=2)
         temp_stats.update(
             'e',
-            CharacterResult::Correct,
+            CharacterResult::Correct(None),
             2,
             Duration::from_secs(0),
             &config,
@@ -400,7 +400,7 @@ mod tests {
         // Type 'l' corrected (position=3)
         temp_stats.update(
             'l',
-            CharacterResult::Corrected,
+            CharacterResult::Corrected(None),
             3,
             Duration::from_secs(1),
             &config,
@@ -440,14 +440,14 @@ mod tests {
         // Simulate typing "hi" perfectly with no errors and completing it
         temp_stats.update(
             'h',
-            CharacterResult::Correct,
+            CharacterResult::Correct(None),
             1,
             Duration::from_secs(0),
             &config,
         );
         temp_stats.update(
             'i',
-            CharacterResult::Correct,
+            CharacterResult::Correct(None),
             2,
             Duration::from_secs(1),
             &config,
@@ -482,14 +482,14 @@ mod tests {
         // Target text is "hello" (5 chars) but user only types "he" (2 chars)
         temp_stats.update(
             'h',
-            CharacterResult::Correct,
+            CharacterResult::Correct(None),
             1,
             Duration::from_secs(0),
             &config,
         );
         temp_stats.update(
             'e',
-            CharacterResult::Correct,
+            CharacterResult::Correct(None),
             2,
             Duration::from_secs(1),
             &config,

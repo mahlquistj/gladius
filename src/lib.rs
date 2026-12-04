@@ -84,9 +84,9 @@
 //!
 //! // Process typing input
 //! match session.input(Some('T')) {
-//!     Some((ch, CharacterResult::Correct)) => println!("Correct: {}", ch),
+//!     Some((ch, CharacterResult::Correct(_))) => println!("Correct: {}", ch),
 //!     Some((ch, CharacterResult::Wrong)) => println!("Wrong: {}", ch),
-//!     Some((ch, CharacterResult::Corrected)) => println!("Corrected: {}", ch),
+//!     Some((ch, CharacterResult::Corrected(_))) => println!("Corrected: {}", ch),
 //!     Some((ch, CharacterResult::Deleted(state))) => println!("Deleted: {} (was {:?})", ch, state),
 //!     None => println!("No input processed"),
 //! }
@@ -99,6 +99,7 @@
 //!
 //! let config = Configuration {
 //!     measurement_interval_seconds: 0.5, // More frequent measurements
+//!     ..Default::default()
 //! };
 //!
 //! let session = TypingSession::new("Hello, world!")
@@ -116,7 +117,7 @@
 //! let rendered: Vec<String> = session.render(|ctx| {
 //!     let cursor = if ctx.has_cursor { " |" } else { "" };
 //!     let state = match ctx.character.state {
-//!         gladius::State::Correct => "✓",
+//!         gladius::State::Correct(_) => "✓",
 //!         gladius::State::Wrong => "✗",
 //!         gladius::State::None => "·",
 //!         _ => "?",
@@ -229,12 +230,16 @@ type Float = f64;
 /// # Examples
 ///
 /// ```rust
-/// use gladius::State;
+/// use gladius::{State, FingeringVerdict};
 ///
 /// // Priority ordering (Higher states override lower ones)
-/// assert!(State::Wrong > State::Corrected);
-/// assert!(State::Corrected > State::Correct);
-/// assert!(State::Correct > State::None);
+/// assert!(State::Wrong > State::Corrected(None));
+/// assert!(State::Corrected(None) > State::Correct(None));
+/// assert!(State::Correct(None) > State::None);
+///
+/// // Within `Correct`, a misfingered char sorts above a well-fingered one
+/// // (worst technique wins when rolling up to a word)
+/// assert!(State::Correct(Some(FingeringVerdict::Wrong)) > State::Correct(Some(FingeringVerdict::Correct)));
 /// ```
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum State {
@@ -246,10 +251,10 @@ pub enum State {
     // The below are in a specific order to updating words properly
 
     // == Post add ==
-    /// The text is correct
-    Correct,
-    /// The text was corrected
-    Corrected,
+    /// The text is correct, with an optional technique verdict
+    Correct(Option<FingeringVerdict>),
+    /// The text was corrected, with an optional technique verdict
+    Corrected(Option<FingeringVerdict>),
     /// The text is wrong
     Wrong,
 
@@ -260,6 +265,24 @@ pub enum State {
     WasCorrected,
     /// The text was wrong, but has since been deleted or corrected
     WasWrong,
+}
+
+/// Judgment of whether the correct finger (shift side) was used
+///
+/// Produced only for characters that were typed *correctly* (the character
+/// matched). It grades **how** the character was produced (technique),
+/// independently of **whether** it was the right character (accuracy). See
+/// `docs/fingering-plan.md`.
+///
+/// `Correct` sorts below `Wrong` so that, when rolling per-character states
+/// up to a word, a misfingered character wins (worst-technique-colors-the-word)
+/// without affecting the cross-variant ordering that drives accuracy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FingeringVerdict {
+    /// Right shift side (or accepted side) for the character
+    Correct,
+    /// Wrong shift side for the character
+    Wrong,
 }
 
 /// Which physical Shift key was pressed while producing a character
@@ -383,12 +406,12 @@ impl From<Option<char>> for Keystroke {
 /// use gladius::{CharacterResult, State};
 ///
 /// // Typing the correct character first time
-/// let result = CharacterResult::Correct;
+/// let result = CharacterResult::Correct(None);
 ///
 /// // Typing wrong, then deleting and typing correctly
 /// let wrong = CharacterResult::Wrong;
 /// let deleted = CharacterResult::Deleted(State::Wrong);
-/// let corrected = CharacterResult::Corrected;
+/// let corrected = CharacterResult::Corrected(None);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CharacterResult {
@@ -396,10 +419,12 @@ pub enum CharacterResult {
     Deleted(State),
     /// Character was typed incorrectly (doesn't match expected character)
     Wrong,
-    /// Character was typed correctly after being previously wrong (correction)
-    Corrected,
-    /// Character was typed correctly on the first attempt
-    Correct,
+    /// Character was typed correctly after being previously wrong (correction),
+    /// with an optional technique verdict (`None` = not graded)
+    Corrected(Option<FingeringVerdict>),
+    /// Character was typed correctly on the first attempt, with an optional
+    /// technique verdict (`None` = not graded)
+    Correct(Option<FingeringVerdict>),
 }
 
 /// Represents a word in the text with its boundaries and typing state
@@ -416,7 +441,7 @@ pub enum CharacterResult {
 /// let word = Word {
 ///     start: 0,    // First character index
 ///     end: 4,      // Last character index + 1 (exclusive)
-///     state: State::Correct,
+///     state: State::Correct(None),
 /// };
 ///
 /// // Check if a character index is part of this word
@@ -460,7 +485,7 @@ impl Word {
 ///
 /// let char = Character {
 ///     char: 'a',
-///     state: State::Correct,
+///     state: State::Correct(None),
 /// };
 ///
 /// // Unicode characters are fully supported

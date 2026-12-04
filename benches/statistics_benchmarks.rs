@@ -33,7 +33,7 @@ fn benchmark_statistics_update(c: &mut Criterion) {
                         let result = if i % 10 == 0 {
                             CharacterResult::Wrong
                         } else {
-                            CharacterResult::Correct
+                            CharacterResult::Correct(None)
                         };
                         let elapsed = Duration::from_millis(i as u64 * 50); // 50ms per keystroke
 
@@ -81,7 +81,7 @@ fn benchmark_statistics_tracker_update(c: &mut Criterion) {
                         let result = if i % 10 == 0 {
                             CharacterResult::Wrong
                         } else {
-                            CharacterResult::Correct
+                            CharacterResult::Correct(None)
                         };
 
                         tracker.update(
@@ -142,7 +142,7 @@ fn benchmark_measurement_creation(c: &mut Criterion) {
                 result: if i % 10 == 0 {
                     CharacterResult::Wrong
                 } else {
-                    CharacterResult::Correct
+                    CharacterResult::Correct(None)
                 },
             };
             input_history.push(input);
@@ -192,7 +192,7 @@ fn benchmark_statistics_finalization(c: &mut Criterion) {
             let result = if i % 10 == 0 {
                 CharacterResult::Wrong
             } else {
-                CharacterResult::Correct
+                CharacterResult::Correct(None)
             };
             let elapsed = Duration::from_millis(i as u64 * 50);
 
@@ -230,10 +230,10 @@ fn benchmark_character_result_processing(c: &mut Criterion) {
     }
 
     let results = vec![
-        CharacterResult::Correct,
+        CharacterResult::Correct(None),
         CharacterResult::Wrong,
-        CharacterResult::Corrected,
-        CharacterResult::Deleted(State::Correct),
+        CharacterResult::Corrected(None),
+        CharacterResult::Deleted(State::Correct(None)),
         CharacterResult::Deleted(State::Wrong),
     ];
 
@@ -290,7 +290,7 @@ fn benchmark_error_tracking(c: &mut Criterion) {
                         let result = if (i as f64 / input_count as f64) < error_rate {
                             CharacterResult::Wrong
                         } else {
-                            CharacterResult::Correct
+                            CharacterResult::Correct(None)
                         };
                         let elapsed = Duration::from_millis(i as u64 * 50);
 
@@ -334,6 +334,7 @@ fn benchmark_measurement_intervals(c: &mut Criterion) {
                     let mut stats = TempStatistics::default();
                     let config = Configuration {
                         measurement_interval_seconds: interval,
+                        ..Default::default()
                     };
 
                     for i in 0..input_count {
@@ -341,7 +342,7 @@ fn benchmark_measurement_intervals(c: &mut Criterion) {
                         let result = if i % 10 == 0 {
                             CharacterResult::Wrong
                         } else {
-                            CharacterResult::Correct
+                            CharacterResult::Correct(None)
                         };
                         let elapsed = Duration::from_millis(i as u64 * 100); // 100ms per keystroke
 

@@ -22,6 +22,8 @@
 //!
 //! A lookup miss (no entry for a character) is [`ShiftRule::Ignored`].
 
+use crate::{FingeringVerdict, ShiftEvidence};
+
 /// Which shift states are acceptable for a given character
 ///
 /// A bitset over the three *recorded* shift states that a [`Keystroke`] can
@@ -135,9 +137,69 @@ pub enum ShiftRule {
 ///   is skipped upstream before a layout is consulted.
 ///
 /// [`ShiftEvidence::NotRecorded`]: crate::ShiftEvidence::NotRecorded
-pub trait KeyboardLayout {
+///
+/// `Debug` is a supertrait so sessions holding `Rc<dyn KeyboardLayout>`
+/// keep their derived `Debug`.
+pub trait KeyboardLayout: std::fmt::Debug {
     /// The shift rule for a character
     fn shift_rule(&self, ch: char) -> ShiftRule;
+}
+
+/// A resolved grading context for a single keystroke
+///
+/// Bundles the layout borrow with grading policy so `InputHandler` doesn't
+/// need to know where the layout lives (the session owns it; see plan §4
+/// Option 1). Constructed per call on the hot path — it is a plain two-field
+/// struct, no allocation.
+#[derive(Debug)]
+pub struct Grading<'a> {
+    /// The host-provided layout consulted per character
+    ///
+    /// `Debug` bound comes from the [`KeyboardLayout`] supertrait.
+    pub layout: &'a dyn KeyboardLayout,
+    /// Whether typing an uppercase char with no shift (`NonePressed`) is
+    /// graded `Correct` (Caps Lock adopted) instead of `Wrong`
+    pub allow_capslock: bool,
+}
+
+impl Grading<'_> {
+    /// Grade the technique of a correctly-typed character
+    ///
+    /// Returns `None` exactly when the keystroke is *not gradeable*:
+    /// no evidence (`NotRecorded`) or the layout is `Ignored` for this char.
+    /// `Some(_)` always means a real grade happened.
+    ///
+    /// This is pure set membership (plan §2): verdict = recorded shift state
+    /// ∈ allowed set, with `allow_capslock` widening the set by `NO_SHIFT`
+    /// rather than suppressing the grade ("config defines correct technique").
+    pub fn verdict(
+        &self,
+        expected: char,
+        evidence: crate::ShiftEvidence,
+    ) -> Option<FingeringVerdict> {
+        // Silence is not a grade — absence of evidence exits before the
+        // layout is consulted at all.
+        if evidence == ShiftEvidence::NotRecorded {
+            return None;
+        }
+        match self.layout.shift_rule(expected) {
+            ShiftRule::Ignored => None,
+            ShiftRule::Graded(allowed) => {
+                let allowed = if self.allow_capslock {
+                    // Caps Lock allowed == Caps Lock *is* correct technique:
+                    // no-shift joins the allowed set, verdict is still graded.
+                    allowed.union(AllowedShift::ONLY_NONE)
+                } else {
+                    allowed
+                };
+                Some(if allowed.contains(evidence) {
+                    FingeringVerdict::Correct
+                } else {
+                    FingeringVerdict::Wrong
+                })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +212,7 @@ mod tests {
     /// Mirrors the reference rules the docs suggest hosts ship for US QWERTY
     /// touch-typing: lowercase letters allow only no-shift; uppercase letters
     /// are graded per a small opposite-hand table; everything else is ignored.
+    #[derive(Debug)]
     struct FixtureLayout;
 
     impl FixtureLayout {

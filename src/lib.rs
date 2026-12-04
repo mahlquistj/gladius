@@ -36,6 +36,7 @@
 //! - **Words per minute** (raw, corrected, actual)
 //! - **Input per minute** (raw, actual)  
 //! - **Accuracy percentages** (raw, actual)
+//! - **Technique (fingering) accuracy** as a separate axis
 //! - **Consistency analysis** with standard deviation
 //! - **Detailed error tracking** by character and word
 //! - **Real-time measurements** at configurable intervals
@@ -49,6 +50,7 @@
 //!
 //! ### ⚙️ **Configurable Behavior**
 //! - **Measurement intervals** for statistics collection
+//! - **Technique grading** via a host-provided keyboard layout (opt-in)
 //! - **Line wrapping options** (word boundaries vs. character wrapping)
 //! - **Newline handling** (respect or ignore paragraph breaks)
 //! - **Performance tuning** for different use cases
@@ -69,7 +71,8 @@
 //! | [`statistics`] | Performance data collection and analysis | [`Statistics`](statistics::Statistics), [`TempStatistics`](statistics::TempStatistics) |
 //! | [`statistics_tracker`] | Real-time statistics coordination | [`StatisticsTracker`](statistics_tracker::StatisticsTracker) |
 //! | [`render`] | Text display and line management | [`RenderingContext`](render::RenderingContext), [`LineContext`](render::LineContext) |
-//! | [`math`] | Performance calculation algorithms | [`Wpm`](math::Wpm), [`Accuracy`](math::Accuracy), [`Consistency`](math::Consistency) |
+//! | [`math`] | Performance calculation algorithms | [`Wpm`](math::Wpm), [`Accuracy`](math::Accuracy), [`Consistency`](math::Consistency), [`Technique`](math::Technique) |
+//! | [`keyboard`] | Technique grading rules (host-owned layouts) | [`KeyboardLayout`](keyboard::KeyboardLayout), [`ShiftRule`](keyboard::ShiftRule) |
 //! | [`config`] | Runtime behavior configuration | [`Configuration`](config::Configuration) |
 //!
 //! ## Usage Examples
@@ -165,6 +168,67 @@
 //!     println!("Character errors: {:?}", stats.counters.char_errors);
 //! }
 //! ```
+//!
+//! ### Technique (Fingering) Grading
+//!
+//! Gladius grades *how* a character was typed, not just *what* was typed —
+//! e.g. uppercase `Y` with the right-hand shift is correct technique, with
+//! the left-hand shift it is not. Technique is a **separate axis**: by
+//! default it never touches accuracy or WPM.
+//!
+//! ```rust
+//! use std::rc::Rc;
+//! use gladius::{TypingSession, CharacterResult, Keystroke, ShiftEvidence, ShiftKey, FingeringVerdict};
+//! use gladius::keyboard::{AllowedShift, KeyboardLayout, ShiftRule};
+//!
+//! /// Example of a host-owned table. Gladius ships **no layouts** —
+//! /// real tables depend on physical keyboard, language, and remapping.
+//! #[derive(Debug)]
+//! struct LettersOnly;
+//!
+//! impl KeyboardLayout for LettersOnly {
+//!     fn shift_rule(&self, ch: char) -> ShiftRule {
+//!         match ch {
+//!             'Y' => ShiftRule::Graded(AllowedShift::ONLY_RIGHT),
+//!             'y' => ShiftRule::Graded(AllowedShift::ONLY_NONE),
+//!             _ => ShiftRule::Ignored,
+//!         }
+//!     }
+//! }
+//!
+//! let mut session = TypingSession::new("Y")
+//!     .unwrap()
+//!     .with_layout(Rc::new(LettersOnly));
+//!
+//! // Uppercase typed with the wrong shift hand ⇒ content correct,
+//! // technique wrong
+//! let (_, result) = session
+//!     .input(Keystroke::with_evidence('Y', ShiftEvidence::Pressed(ShiftKey::Left)))
+//!     .unwrap();
+//! assert_eq!(result, CharacterResult::Correct(Some(FingeringVerdict::Wrong)));
+//!
+//! let stats = session.finalize();
+//! assert_eq!(stats.technique.percentage, 0.0); // one graded keystroke, wrong
+//! assert_eq!(stats.accuracy.raw, 100.0);       // separate axis: accuracy clean
+//! ```
+//!
+//! #### Host contract
+//!
+//! - **Legacy input is never penalized.** `input(Some('a'))` converts via
+//!   `From<Option<char>>` to `ShiftEvidence::NotRecorded`: the verdict is
+//!   always `None` and no technique counter moves.
+//! - **A `Keystroke` makes shift a fact, not silence.**
+//!   `ShiftEvidence::NonePressed` must mean *observed: no shift was down*.
+//!   If your host cannot observe shift state, send plain `input(char)`
+//!   instead — do not fabricate `NonePressed`.
+//! - **Grading is off by absence.** No layout (`with_layout` never called)
+//!   or `ShiftRule::Ignored` for a character ⇒ verdict `None`. A `Some(_)`
+//!   verdict always means the keystroke was graded.
+//! - **Policy knobs are config, rules are host data.** `strict_fingering`
+//!   folds technique errors into accuracy (opt-in); `allow_capslock` treats
+//!   Caps-Lock-style uppercase (recorded shift absence) as correct
+//!   technique. The character→rule tables themselves are yours: implement
+//!   [`KeyboardLayout`](keyboard::KeyboardLayout) on your own type.
 //!
 //! ## Performance Characteristics
 //!

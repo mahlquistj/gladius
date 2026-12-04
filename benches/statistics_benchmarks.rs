@@ -132,6 +132,8 @@ fn benchmark_measurement_creation(c: &mut Criterion) {
                     i + 1,
                     i / 10,
                     i / 20,
+                    0,
+                    0,
                 );
                 previous_measurements.push(measurement);
             }
@@ -161,6 +163,8 @@ fn benchmark_measurement_creation(c: &mut Criterion) {
                         black_box(input_history.len()),
                         black_box(history_size / 10),
                         black_box(history_size / 20),
+                        black_box(0),
+                        black_box(0),
                     )
                 })
             },

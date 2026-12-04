@@ -36,9 +36,9 @@ use std::collections::HashMap;
 pub use web_time::{Duration, Instant};
 
 use crate::{
-    CharacterResult, State, Timestamp, Word,
+    CharacterResult, FingeringVerdict, State, Timestamp, Word,
     config::Configuration,
-    math::{Accuracy, Consistency, Ipm, Wpm},
+    math::{Accuracy, Consistency, Ipm, Technique, Wpm},
 };
 
 /// Individual keystroke event with timing and correctness information
@@ -70,6 +70,8 @@ pub struct Measurement {
     pub accuracy: Accuracy,
     /// Typing consistency up to this point in time
     pub consistency: Consistency,
+    /// Fingering technique up to this point in time
+    pub technique: Technique,
 }
 
 impl Measurement {
@@ -93,6 +95,9 @@ impl Measurement {
     /// * `adds` - Total number of characters added (not including deletions)
     /// * `errors` - Total number of errors made
     /// * `corrections` - Total number of corrections made
+    /// * `fingerings` - Graded keystrokes with correct technique
+    /// * `fingering_errors` - Graded keystrokes with wrong technique
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         timestamp: Timestamp,
         input_len: usize,
@@ -101,12 +106,15 @@ impl Measurement {
         adds: usize,
         errors: usize,
         corrections: usize,
+        fingerings: usize,
+        fingering_errors: usize,
     ) -> Self {
         let minutes = timestamp / 60.0;
 
         let wpm = Wpm::calculate(input_history.len(), errors, corrections, minutes);
         let ipm = Ipm::calculate(adds, input_history.len(), minutes);
         let accuracy = Accuracy::calculate(input_len, errors, corrections);
+        let technique = Technique::calculate(fingerings, fingering_errors);
 
         // Calculate consistency - create a temporary Vec with all WPM measurements
         let all_wpm_measurements: Vec<Wpm> = previous_measurements
@@ -123,6 +131,7 @@ impl Measurement {
             ipm,
             accuracy,
             consistency,
+            technique,
         }
     }
 }
@@ -149,6 +158,13 @@ pub struct CounterData {
     pub corrections: usize,
     /// Number of times correct characters were deleted (typing inefficiency)
     pub wrong_deletes: usize,
+    /// Graded keystrokes with correct technique (verdict `Some(Correct)`)
+    ///
+    /// Counted per *attempt*: a deleted-and-retyped keystroke counts each
+    /// time it produces a verdict.
+    pub fingerings: usize,
+    /// Graded keystrokes with wrong technique (verdict `Some(Wrong)`)
+    pub fingering_errors: usize,
 }
 
 /// Complete statistical analysis of a finished typing session
@@ -165,6 +181,11 @@ pub struct Statistics {
     pub accuracy: Accuracy,
     /// Final consistency percentages and standard deviations
     pub consistency: Consistency,
+    /// Final fingering technique percentage
+    ///
+    /// A separate axis from `accuracy`: unaffected by content errors unless
+    /// `strict_fingering` is enabled.
+    pub technique: Technique,
     /// Total duration of the typing session
     pub duration: Duration,
 
@@ -235,7 +256,7 @@ impl TempStatistics {
     ) {
         let timestamp = elapsed.as_secs_f64();
         // Update input history and counters
-        self.update_from_result(char, result, timestamp);
+        self.update_from_result(char, result, timestamp, config.strict_fingering);
 
         // Take measurement if enough time has elapsed
         if self.should_take_measurement(timestamp, config.measurement_interval_seconds) {
@@ -261,32 +282,49 @@ impl TempStatistics {
             self.counters.adds,
             self.counters.errors,
             self.counters.corrections,
+            self.counters.fingerings,
+            self.counters.fingering_errors,
         );
         self.measurements.push(measurement);
         self.last_measurement = Some(timestamp);
     }
 
     /// Update counters and input history
-    fn update_from_result(&mut self, char: char, result: CharacterResult, timestamp: Timestamp) {
+    ///
+    /// `strict_fingering` additionally counts wrong technique verdicts as
+    /// content errors, propagating them into accuracy/WPM/consistency like
+    /// any other error (no special-casing).
+    fn update_from_result(
+        &mut self,
+        char: char,
+        result: CharacterResult,
+        timestamp: Timestamp,
+        strict_fingering: bool,
+    ) {
         match result {
             CharacterResult::Deleted(state) => {
                 self.counters.deletes += 1;
                 if matches!(state, State::Correct(_) | State::Corrected(_)) {
                     self.counters.wrong_deletes += 1
                 }
+                // Technique counters are untouched by deletions: the verdict
+                // was already recorded when the keystroke happened.
             }
             CharacterResult::Wrong => {
                 self.counters.errors += 1;
                 self.counters.adds += 1;
                 *self.counters.char_errors.entry(char).or_insert(0) += 1;
+                // No technique verdict for wrong characters (moot)
             }
-            CharacterResult::Corrected(_) => {
+            CharacterResult::Corrected(verdict) => {
                 self.counters.corrections += 1;
                 self.counters.adds += 1;
+                self.count_fingering(verdict, strict_fingering);
             }
-            CharacterResult::Correct(_) => {
+            CharacterResult::Correct(verdict) => {
                 self.counters.corrects += 1;
                 self.counters.adds += 1;
+                self.count_fingering(verdict, strict_fingering);
             }
         }
         self.input_history.push(Input {
@@ -294,6 +332,20 @@ impl TempStatistics {
             char,
             result,
         });
+    }
+
+    /// Fold a technique verdict into the counters
+    fn count_fingering(&mut self, verdict: Option<FingeringVerdict>, strict_fingering: bool) {
+        match verdict {
+            Some(FingeringVerdict::Correct) => self.counters.fingerings += 1,
+            Some(FingeringVerdict::Wrong) => {
+                self.counters.fingering_errors += 1;
+                if strict_fingering {
+                    self.counters.errors += 1;
+                }
+            }
+            None => {}
+        }
     }
 
     /// Convert temporary statistics into final session statistics
@@ -330,6 +382,7 @@ impl TempStatistics {
             ipm,
             accuracy,
             consistency,
+            technique,
             ..
         } = measurements.last().copied().unwrap();
 
@@ -338,6 +391,7 @@ impl TempStatistics {
             ipm,
             accuracy,
             consistency,
+            technique,
             duration,
             measurements,
             input_history,
@@ -538,5 +592,143 @@ mod tests {
             stats.missing_characters, 10,
             "missing_characters should equal target length when nothing typed"
         );
+    }
+
+    #[test]
+    fn test_technique_counters_non_strict() {
+        // Separate axes: a wrong verdict bumps technique counters only;
+        // accuracy/errors stay clean
+        let config = Configuration {
+            strict_fingering: false,
+            ..Default::default()
+        };
+
+        let mut temp_stats = TempStatistics::default();
+        temp_stats.update(
+            'Y',
+            CharacterResult::Correct(Some(FingeringVerdict::Wrong)),
+            1,
+            Duration::from_secs(0),
+            &config,
+        );
+        temp_stats.update(
+            'x',
+            CharacterResult::Correct(Some(FingeringVerdict::Correct)),
+            2,
+            Duration::from_secs(0),
+            &config,
+        );
+        // Unggraded keystroke (no evidence) counts on neither side
+        temp_stats.update(
+            '1',
+            CharacterResult::Correct(None),
+            3,
+            Duration::from_secs(0),
+            &config,
+        );
+
+        assert_eq!(temp_stats.counters.fingering_errors, 1);
+        assert_eq!(temp_stats.counters.fingerings, 1);
+        assert_eq!(
+            temp_stats.counters.errors, 0,
+            "non-strict keeps errors clean"
+        );
+        assert_eq!(temp_stats.counters.corrects, 3);
+
+        let stats = temp_stats.finalize(Duration::from_secs(1), 3, 3);
+        // 1 correct of 2 graded
+        assert_eq!(stats.technique.percentage, 50.0);
+        assert_eq!(stats.accuracy.raw, 100.0);
+    }
+
+    #[test]
+    fn test_technique_counters_strict() {
+        // Strict mode: wrong verdict additionally counts as an error,
+        // propagating to accuracy like any other error
+        let config = Configuration {
+            strict_fingering: true,
+            ..Default::default()
+        };
+
+        let mut temp_stats = TempStatistics::default();
+        temp_stats.update(
+            'Y',
+            CharacterResult::Correct(Some(FingeringVerdict::Wrong)),
+            1,
+            Duration::from_secs(0),
+            &config,
+        );
+        temp_stats.update(
+            'x',
+            CharacterResult::Correct(Some(FingeringVerdict::Correct)),
+            2,
+            Duration::from_secs(0),
+            &config,
+        );
+
+        assert_eq!(temp_stats.counters.fingering_errors, 1);
+        assert_eq!(temp_stats.counters.errors, 1, "strict propagates to errors");
+        // corrects still counts the keystroke as content-correct
+        assert_eq!(temp_stats.counters.corrects, 2);
+
+        let stats = temp_stats.finalize(Duration::from_secs(1), 2, 2);
+        assert_eq!(stats.technique.percentage, 50.0);
+        assert_eq!(stats.accuracy.raw, 50.0, "strict lowers accuracy");
+    }
+
+    #[test]
+    fn test_technique_double_counts_attempts() {
+        // Resolved decision: technique grades attempts, so a misfingered
+        // keystroke that is deleted and retyped counts twice. The delete
+        // itself never touches technique counters.
+        let config = Configuration::default();
+
+        let mut temp_stats = TempStatistics::default();
+        temp_stats.update(
+            'Y',
+            CharacterResult::Correct(Some(FingeringVerdict::Wrong)),
+            1,
+            Duration::from_secs(0),
+            &config,
+        );
+        temp_stats.update(
+            'Y',
+            CharacterResult::Deleted(State::Correct(Some(FingeringVerdict::Wrong))),
+            0,
+            Duration::from_secs(0),
+            &config,
+        );
+        temp_stats.update(
+            'Y',
+            CharacterResult::Corrected(Some(FingeringVerdict::Wrong)),
+            1,
+            Duration::from_secs(0),
+            &config,
+        );
+
+        assert_eq!(temp_stats.counters.fingering_errors, 2);
+        assert_eq!(temp_stats.counters.fingerings, 0);
+        assert_eq!(temp_stats.counters.deletes, 1);
+        assert_eq!(temp_stats.counters.wrong_deletes, 1);
+    }
+
+    #[test]
+    fn test_technique_vacuously_perfect_when_ungraded() {
+        // Legacy input() path: verdicts are always None, technique stays 100
+        let config = Configuration::default();
+
+        let mut temp_stats = TempStatistics::default();
+        temp_stats.update(
+            'a',
+            CharacterResult::Correct(None),
+            1,
+            Duration::from_secs(0),
+            &config,
+        );
+
+        let stats = temp_stats.finalize(Duration::from_secs(1), 1, 1);
+        assert_eq!(stats.technique.percentage, 100.0);
+        assert_eq!(stats.counters.fingerings, 0);
+        assert_eq!(stats.counters.fingering_errors, 0);
     }
 }

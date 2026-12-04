@@ -1,7 +1,8 @@
 //! # Math Module - Typing Performance Calculations
 //!
 //! This module provides mathematical functions for calculating various typing performance metrics
-//! including Words Per Minute (WPM), Inputs Per Minute (IPM), Accuracy, and Consistency.
+//! including Words Per Minute (WPM), Inputs Per Minute (IPM), Accuracy,
+//! Consistency, and Technique (fingering quality).
 //!
 //! ## Mathematical Foundations
 //!
@@ -283,6 +284,71 @@ impl Accuracy {
             raw: (1.0 - (total_errors / input_len)) * 100.0,
             actual: (1.0 - (actual_errors / input_len)) * 100.0,
         }
+    }
+}
+
+/// # Typing Technique
+///
+/// Measures fingering quality as a **separate axis** from content accuracy:
+/// how well the typist used the correct modifier hand, per the host-provided
+/// [`KeyboardLayout`].
+///
+/// ## Mathematical Formula
+///
+/// $$T = \frac{G_{ok}}{G_{ok} + G_{bad}} \times 100\%$$
+///
+/// Where:
+/// - $G_{ok}$ = graded keystrokes with a correct technique verdict
+/// - $G_{bad}$ = graded keystrokes with a wrong technique verdict
+///
+/// Keystrokes without a verdict (`None` — no shift evidence recorded, or the
+/// layout has no rule for the character) are **excluded from both sides**.
+/// With nothing graded, technique is vacuously perfect: `100.0`.
+///
+/// ## Usage Notes
+///
+/// - Each *attempt* is counted once, so a misfingered keystroke that is later
+///   deleted and mistyped again counts twice — the metric grades motions,
+///   not final characters.
+/// - In `strict_fingering` mode wrong verdicts additionally raise the error
+///   count, lowering `Accuracy` and corrected `Wpm` like any other error.
+///
+/// [`KeyboardLayout`]: crate::keyboard::KeyboardLayout
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct Technique {
+    /// Percentage of graded keystrokes with correct technique
+    pub percentage: Float,
+}
+
+impl Technique {
+    /// Calculate technique accuracy from graded-keystroke counters
+    ///
+    /// # Parameters
+    ///
+    /// * `graded_correct` - Keystrokes with verdict `Some(Correct)`
+    /// * `graded_wrong` - Keystrokes with verdict `Some(Wrong)`
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use gladius::math::Technique;
+    ///
+    /// let technique = Technique::calculate(8, 2);
+    /// assert_eq!(technique.percentage, 80.0);
+    ///
+    /// // Nothing graded ⇒ vacuously perfect
+    /// let idle = Technique::calculate(0, 0);
+    /// assert_eq!(idle.percentage, 100.0);
+    /// ```
+    pub fn calculate(graded_correct: usize, graded_wrong: usize) -> Self {
+        let graded = graded_correct + graded_wrong;
+        let percentage = if graded == 0 {
+            100.0
+        } else {
+            (graded_correct as Float / graded as Float) * 100.0
+        };
+
+        Self { percentage }
     }
 }
 

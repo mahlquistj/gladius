@@ -1252,4 +1252,53 @@ mod tests {
             CharacterResult::Correct(Some(crate::FingeringVerdict::Wrong))
         );
     }
+
+    #[test]
+    fn test_session_technique_end_to_end() {
+        use crate::config::Configuration;
+        use crate::{FingeringVerdict, Keystroke, ShiftEvidence, ShiftKey};
+
+        let keystrokes = [
+            // 'H' with the wrong (left) shift → graded Wrong
+            Keystroke::with_evidence('H', ShiftEvidence::Pressed(ShiftKey::Left)),
+            // 'i' with no shift → graded Correct
+            Keystroke::with_evidence('i', ShiftEvidence::NonePressed),
+        ];
+
+        // Non-strict: technique suffers, accuracy stays clean
+        let mut session = TypingSession::new("Hi")
+            .unwrap()
+            .with_layout(std::rc::Rc::new(ShiftRightForCapsLayout));
+        for ks in keystrokes {
+            session.input(ks).unwrap();
+        }
+        let stats = session.finalize();
+        assert_eq!(stats.counters.fingering_errors, 1);
+        assert_eq!(stats.counters.fingerings, 1);
+        assert_eq!(stats.counters.errors, 0);
+        assert_eq!(stats.technique.percentage, 50.0);
+        assert_eq!(stats.accuracy.raw, 100.0);
+
+        // Strict: the same input additionally lowers accuracy
+        let config = Configuration {
+            strict_fingering: true,
+            ..Default::default()
+        };
+        let mut session = TypingSession::new("Hi")
+            .unwrap()
+            .with_configuration(config)
+            .with_layout(std::rc::Rc::new(ShiftRightForCapsLayout));
+        for ks in keystrokes {
+            session.input(ks).unwrap();
+        }
+        let stats = session.finalize();
+        assert_eq!(stats.counters.fingering_errors, 1);
+        assert_eq!(stats.counters.errors, 1);
+        assert_eq!(stats.technique.percentage, 50.0);
+        assert_eq!(stats.accuracy.raw, 50.0);
+        assert_eq!(
+            stats.input_history[0].result,
+            CharacterResult::Correct(Some(FingeringVerdict::Wrong))
+        );
+    }
 }

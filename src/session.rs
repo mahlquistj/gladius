@@ -527,7 +527,7 @@ impl TypingSession {
     ///   to type a character or `None` to delete the last character (as before),
     ///   or construct a [`Keystroke`] directly to attach physical shift evidence
     ///   for technique grading. Plain `Option<char>` input carries
-    ///   [`ShiftEvidence::NotRecorded`] and is never technique-graded.
+    ///   [`crate::ShiftEvidence::NotRecorded`] and is never technique-graded.
     ///
     /// # Returns
     ///

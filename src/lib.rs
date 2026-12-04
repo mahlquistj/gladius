@@ -200,6 +200,7 @@
 pub mod buffer;
 pub mod config;
 pub mod input_handler;
+pub mod keyboard;
 pub mod math;
 pub mod render;
 pub mod session;

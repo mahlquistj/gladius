@@ -60,7 +60,7 @@ use crate::input_handler::InputHandler;
 use crate::render::{LineContext, LineRenderConfig, RenderingContext, RenderingIterator};
 use crate::statistics::{Statistics, TempStatistics};
 use crate::statistics_tracker::StatisticsTracker;
-use crate::{Character, CharacterResult, Word};
+use crate::{Character, CharacterResult, Keystroke, Word};
 use web_time::Duration;
 
 /// Complete typing session coordinator and state manager
@@ -523,7 +523,11 @@ impl TypingSession {
     ///
     /// # Parameters
     ///
-    /// * `input` - `Some(char)` to type a character, `None` to delete the last character
+    /// * `input` - anything convertible into a [`Keystroke`]: pass `Some(char)`
+    ///   to type a character or `None` to delete the last character (as before),
+    ///   or construct a [`Keystroke`] directly to attach physical shift evidence
+    ///   for technique grading. Plain `Option<char>` input carries
+    ///   [`ShiftEvidence::NotRecorded`] and is never technique-graded.
     ///
     /// # Returns
     ///
@@ -538,6 +542,18 @@ impl TypingSession {
     /// - `Deleted(state)`: Character was deleted, with its previous state
     ///
     /// # Examples
+    ///
+    /// ```rust
+    /// use gladius::session::TypingSession;
+    /// use gladius::{CharacterResult, Keystroke, ShiftEvidence, ShiftKey};
+    ///
+    /// let mut session = TypingSession::new("Hello").unwrap();
+    ///
+    /// // With a Keystroke: observed 'H' typed using the left shift.
+    /// let ks = Keystroke::with_evidence('H', ShiftEvidence::Pressed(ShiftKey::Left));
+    /// let result = session.input(ks).unwrap();
+    /// assert_eq!(result.1, CharacterResult::Correct);
+    /// ```
     ///
     /// ```rust
     /// use gladius::session::TypingSession;
@@ -565,10 +581,13 @@ impl TypingSession {
     /// assert_eq!(result.0, 'e');
     /// assert_eq!(result.1, CharacterResult::Corrected);
     /// ```
-    pub fn input(&mut self, input: Option<char>) -> Option<(char, CharacterResult)> {
+    pub fn input(&mut self, input: impl Into<Keystroke>) -> Option<(char, CharacterResult)> {
+        // Shift evidence is accepted but not yet evaluated; technique
+        // grading consumes it once an evaluation layout is configured.
+        let keystroke = input.into();
         let result = self
             .input_handler
-            .process_input(input, &mut self.text_buffer);
+            .process_input(keystroke.char, &mut self.text_buffer);
 
         // Update statistics if we got a result
         if let Some((char, char_result)) = result {
@@ -1116,5 +1135,48 @@ mod tests {
         // Type space after hello
         spaced.input(Some(' ')).unwrap();
         assert_eq!(spaced.words_typed_count(), 1);
+    }
+
+    #[test]
+    fn test_input_accepts_keystroke() {
+        // input() must behave identically for plain chars and keystrokes:
+        // shift evidence is accepted but not yet graded.
+        let mut with_keystrokes = TypingSession::new("Hello").unwrap();
+        let mut with_input = TypingSession::new("Hello").unwrap();
+
+        with_keystrokes
+            .input(Keystroke::with_evidence(
+                'H',
+                crate::ShiftEvidence::Pressed(crate::ShiftKey::Right),
+            ))
+            .unwrap();
+        with_input.input(Some('H')).unwrap();
+
+        for ch in "ello".chars() {
+            with_keystrokes.input(Keystroke::char(ch)).unwrap();
+            with_input.input(Some(ch)).unwrap();
+        }
+
+        assert!(with_keystrokes.is_fully_typed());
+        assert_eq!(with_keystrokes.input_len(), with_input.input_len());
+        assert_eq!(
+            with_keystrokes.statistics().counters.corrects,
+            with_input.statistics().counters.corrects
+        );
+    }
+
+    #[test]
+    fn test_input_keystroke_delete() {
+        let mut session = TypingSession::new("ab").unwrap();
+
+        // Type a wrong char via keystroke, then delete via Keystroke::delete()
+        session.input(Keystroke::char('x')).unwrap();
+        let result = session.input(Keystroke::delete()).unwrap();
+        assert_eq!(result.0, 'x');
+        assert!(matches!(result.1, CharacterResult::Deleted(_)));
+        assert_eq!(session.input_len(), 0);
+
+        // Deleting on empty input yields None, same as input(None)
+        assert!(session.input(Keystroke::delete()).is_none());
     }
 }

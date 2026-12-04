@@ -261,6 +261,111 @@ pub enum State {
     WasWrong,
 }
 
+/// Which physical Shift key was pressed while producing a character
+///
+/// Distinguishing left from right allows grading *technique* (touch-typing
+/// finger assignment), independent of whether the correct *character* was
+/// produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShiftKey {
+    /// The left Shift key
+    Left,
+    /// The right Shift key
+    Right,
+}
+
+/// What the host observed on the Shift keys while a character was typed
+///
+/// The three states matter for technique grading:
+///
+/// * [`NotRecorded`](ShiftEvidence::NotRecorded) - the host cannot (or did
+///   not) observe physical keys; the keystroke is **not graded**
+/// * [`NonePressed`](ShiftEvidence::NonePressed) - observed absence: the
+///   character was typed while no Shift was held; this **is** gradeable
+///   (e.g. typing an uppercase letter with no Shift is a technique error)
+/// * [`Pressed`](ShiftEvidence::Pressed) - observed presence, with the side
+///
+/// `From<Option<char>> for Keystroke` produces `NotRecorded`, so plain
+/// character input is never silently graded as "no shift was pressed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShiftEvidence {
+    /// The host did not record shift state; technique grading is skipped
+    NotRecorded,
+    /// The host recorded that no shift key was held
+    NonePressed,
+    /// The host recorded which shift key was held
+    Pressed(ShiftKey),
+}
+
+/// A single user input event: either a character (with shift evidence) or a deletion
+///
+/// This is the input unit of [`TypingSession::input`]. Hosts that can
+/// observe which physical key was used (e.g. via web `KeyboardEvent.code`
+/// equivalents) construct a `Keystroke` directly; hosts that cannot keep
+/// passing `Option<char>`, which converts via
+/// [`From<Option<char>> for Keystroke`] with [`ShiftEvidence::NotRecorded`].
+///
+/// # Examples
+///
+/// ```rust
+/// use gladius::{Keystroke, ShiftEvidence, ShiftKey};
+///
+/// // Plain character, no technique evidence
+/// let ks = Keystroke::from(Some('a'));
+/// assert_eq!(ks.shift, ShiftEvidence::NotRecorded);
+///
+/// // Observed: 'A' typed using the left shift
+/// let ks = Keystroke::with_evidence('A', ShiftEvidence::Pressed(ShiftKey::Left));
+/// assert_eq!(ks.shift, ShiftEvidence::Pressed(ShiftKey::Left));
+///
+/// // Deletion
+/// let ks = Keystroke::delete();
+/// assert_eq!(ks.char, None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keystroke {
+    /// The character typed, or `None` for a deletion (backspace)
+    pub char: Option<char>,
+    /// What the host observed on the Shift keys
+    pub shift: ShiftEvidence,
+}
+
+impl Keystroke {
+    /// A keystroke for a typed character with explicit shift evidence
+    pub fn with_evidence(char: char, shift: ShiftEvidence) -> Self {
+        Self {
+            char: Some(char),
+            shift,
+        }
+    }
+
+    /// A keystroke for a typed character without shift evidence (not graded)
+    pub fn char(char: char) -> Self {
+        Self {
+            char: Some(char),
+            shift: ShiftEvidence::NotRecorded,
+        }
+    }
+
+    /// A deletion (backspace) keystroke; shift evidence is irrelevant
+    pub fn delete() -> Self {
+        Self {
+            char: None,
+            shift: ShiftEvidence::NotRecorded,
+        }
+    }
+}
+
+impl From<Option<char>> for Keystroke {
+    /// Converts plain character input into a non-evidenced keystroke
+    fn from(char: Option<char>) -> Self {
+        Self {
+            char,
+            shift: ShiftEvidence::NotRecorded,
+        }
+    }
+}
+
 /// Result of processing a character input during typing
 ///
 /// Indicates what happened when a character was typed or deleted, providing

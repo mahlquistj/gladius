@@ -26,8 +26,8 @@
 //! let config = Configuration::default();
 //!
 //! // Process typing events
-//! tracker.update('h', CharacterResult::Correct, 1, &config);
-//! tracker.update('e', CharacterResult::Correct, 2, &config);
+//! tracker.update('h', CharacterResult::Correct(None), 1, &config);
+//! tracker.update('e', CharacterResult::Correct(None), 2, &config);
 //!
 //! // Mark session complete and get final statistics.
 //! tracker.mark_completed();
@@ -220,7 +220,7 @@ mod tests {
         assert!(stats_tracker.has_started());
 
         // Update with correct character
-        stats_tracker.update('b', CharacterResult::Correct, 2, &config);
+        stats_tracker.update('b', CharacterResult::Correct(None), 2, &config);
         let stats = stats_tracker.statistics();
         assert_eq!(stats.counters.adds, 2);
         assert_eq!(stats.counters.errors, 1);

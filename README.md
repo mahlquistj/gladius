@@ -45,6 +45,7 @@ println!("WPM: {:.1}", session.statistics().measurements.last()
 - **Words per minute** (raw, corrected, actual)
 - **Input per minute** (raw, actual)
 - **Accuracy percentages** (raw, actual)
+- **Technique (fingering) accuracy** as a separate axis
 - **Consistency analysis** with standard deviation
 - **Detailed error tracking** by character and word
 - **Real-time measurements** at configurable intervals
@@ -60,6 +61,7 @@ println!("WPM: {:.1}", session.statistics().measurements.last()
 ### ⚙️ **Configurable Behavior**
 
 - **Measurement intervals** for statistics collection
+- **Technique grading** via a host-provided keyboard layout (opt-in)
 - **Line wrapping options** (word boundaries vs. character wrapping)
 - **Newline handling** (respect or ignore paragraph breaks)
 - **Performance tuning** for different use cases
@@ -124,6 +126,7 @@ use gladius::{TypingSession, config::Configuration};
 
 let config = Configuration {
     measurement_interval_seconds: 0.5, // More frequent measurements
+    ..Default::default()
 };
 
 let session = TypingSession::new("Hello, world!")
@@ -141,7 +144,7 @@ let session = TypingSession::new("hello").unwrap();
 let rendered: Vec<String> = session.render(|ctx| {
     let cursor = if ctx.has_cursor { " |" } else { "" };
     let state = match ctx.character.state {
-        gladius::State::Correct => "✓",
+        gladius::State::Correct(_) => "✓",
         gladius::State::Wrong => "✗",
         gladius::State::None => "·",
         _ => "?",
@@ -149,6 +152,57 @@ let rendered: Vec<String> = session.render(|ctx| {
     format!("{}{}{}", ctx.character.char, state, cursor)
 });
 ```
+
+### Technique (Fingering) Grading
+
+Grade *how* a character was typed — e.g. uppercase `Y` with the right-hand
+shift is correct technique, with the left-hand shift it is not. Technique is
+a **separate axis**: by default it never touches accuracy or WPM.
+
+```rust
+use std::rc::Rc;
+use gladius::{TypingSession, CharacterResult, Keystroke, ShiftEvidence, ShiftKey, FingeringVerdict};
+use gladius::keyboard::{AllowedShift, KeyboardLayout, ShiftRule};
+
+/// Host-owned table — Gladius ships no layouts (physical keyboard,
+/// language, and QMK-style remapping differ per user).
+#[derive(Debug)]
+struct LettersOnly;
+
+impl KeyboardLayout for LettersOnly {
+    fn shift_rule(&self, ch: char) -> ShiftRule {
+        match ch {
+            'Y' => ShiftRule::Graded(AllowedShift::ONLY_RIGHT),
+            'y' => ShiftRule::Graded(AllowedShift::ONLY_NONE),
+            _ => ShiftRule::Ignored,
+        }
+    }
+}
+
+let mut session = TypingSession::new("Y")
+    .unwrap()
+    .with_layout(Rc::new(LettersOnly));
+
+let (_, result) = session
+    .input(Keystroke::with_evidence('Y', ShiftEvidence::Pressed(ShiftKey::Left)))
+    .unwrap();
+assert_eq!(result, CharacterResult::Correct(Some(FingeringVerdict::Wrong)));
+
+let stats = session.finalize();
+assert_eq!(stats.technique.percentage, 0.0); // one graded keystroke, wrong
+assert_eq!(stats.accuracy.raw, 100.0);       // separate axis: accuracy clean
+```
+
+**Host contract:**
+
+- `input(Some('a'))` carries `ShiftEvidence::NotRecorded` — never graded,
+  never penalized.
+- A real `Keystroke` makes shift a *fact*: `NonePressed` means "observed:
+  no shift was down". If you can't observe shift, send plain `input(char)`
+  — don't fabricate `NonePressed`.
+- No layout set ⇒ nothing graded. `Some(verdict)` always means graded.
+- Policy lives in `Configuration` (`strict_fingering`, `allow_capslock`);
+  character→rule tables are yours via `KeyboardLayout`.
 
 ## ⚡ Performance Characteristics
 

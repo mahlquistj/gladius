@@ -36,6 +36,7 @@
 //! - **Words per minute** (raw, corrected, actual)
 //! - **Input per minute** (raw, actual)  
 //! - **Accuracy percentages** (raw, actual)
+//! - **Technique (fingering) accuracy** as a separate axis
 //! - **Consistency analysis** with standard deviation
 //! - **Detailed error tracking** by character and word
 //! - **Real-time measurements** at configurable intervals
@@ -49,6 +50,7 @@
 //!
 //! ### ⚙️ **Configurable Behavior**
 //! - **Measurement intervals** for statistics collection
+//! - **Technique grading** via a host-provided keyboard layout (opt-in)
 //! - **Line wrapping options** (word boundaries vs. character wrapping)
 //! - **Newline handling** (respect or ignore paragraph breaks)
 //! - **Performance tuning** for different use cases
@@ -69,7 +71,8 @@
 //! | [`statistics`] | Performance data collection and analysis | [`Statistics`](statistics::Statistics), [`TempStatistics`](statistics::TempStatistics) |
 //! | [`statistics_tracker`] | Real-time statistics coordination | [`StatisticsTracker`](statistics_tracker::StatisticsTracker) |
 //! | [`render`] | Text display and line management | [`RenderingContext`](render::RenderingContext), [`LineContext`](render::LineContext) |
-//! | [`math`] | Performance calculation algorithms | [`Wpm`](math::Wpm), [`Accuracy`](math::Accuracy), [`Consistency`](math::Consistency) |
+//! | [`math`] | Performance calculation algorithms | [`Wpm`](math::Wpm), [`Accuracy`](math::Accuracy), [`Consistency`](math::Consistency), [`Technique`](math::Technique) |
+//! | [`keyboard`] | Technique grading rules (host-owned layouts) | [`KeyboardLayout`](keyboard::KeyboardLayout), [`ShiftRule`](keyboard::ShiftRule) |
 //! | [`config`] | Runtime behavior configuration | [`Configuration`](config::Configuration) |
 //!
 //! ## Usage Examples
@@ -84,9 +87,9 @@
 //!
 //! // Process typing input
 //! match session.input(Some('T')) {
-//!     Some((ch, CharacterResult::Correct)) => println!("Correct: {}", ch),
+//!     Some((ch, CharacterResult::Correct(_))) => println!("Correct: {}", ch),
 //!     Some((ch, CharacterResult::Wrong)) => println!("Wrong: {}", ch),
-//!     Some((ch, CharacterResult::Corrected)) => println!("Corrected: {}", ch),
+//!     Some((ch, CharacterResult::Corrected(_))) => println!("Corrected: {}", ch),
 //!     Some((ch, CharacterResult::Deleted(state))) => println!("Deleted: {} (was {:?})", ch, state),
 //!     None => println!("No input processed"),
 //! }
@@ -99,6 +102,7 @@
 //!
 //! let config = Configuration {
 //!     measurement_interval_seconds: 0.5, // More frequent measurements
+//!     ..Default::default()
 //! };
 //!
 //! let session = TypingSession::new("Hello, world!")
@@ -116,7 +120,7 @@
 //! let rendered: Vec<String> = session.render(|ctx| {
 //!     let cursor = if ctx.has_cursor { " |" } else { "" };
 //!     let state = match ctx.character.state {
-//!         gladius::State::Correct => "✓",
+//!         gladius::State::Correct(_) => "✓",
 //!         gladius::State::Wrong => "✗",
 //!         gladius::State::None => "·",
 //!         _ => "?",
@@ -165,6 +169,67 @@
 //! }
 //! ```
 //!
+//! ### Technique (Fingering) Grading
+//!
+//! Gladius grades *how* a character was typed, not just *what* was typed —
+//! e.g. uppercase `Y` with the right-hand shift is correct technique, with
+//! the left-hand shift it is not. Technique is a **separate axis**: by
+//! default it never touches accuracy or WPM.
+//!
+//! ```rust
+//! use std::rc::Rc;
+//! use gladius::{TypingSession, CharacterResult, Keystroke, ShiftEvidence, ShiftKey, FingeringVerdict};
+//! use gladius::keyboard::{AllowedShift, KeyboardLayout, ShiftRule};
+//!
+//! /// Example of a host-owned table. Gladius ships **no layouts** —
+//! /// real tables depend on physical keyboard, language, and remapping.
+//! #[derive(Debug)]
+//! struct LettersOnly;
+//!
+//! impl KeyboardLayout for LettersOnly {
+//!     fn shift_rule(&self, ch: char) -> ShiftRule {
+//!         match ch {
+//!             'Y' => ShiftRule::Graded(AllowedShift::ONLY_RIGHT),
+//!             'y' => ShiftRule::Graded(AllowedShift::ONLY_NONE),
+//!             _ => ShiftRule::Ignored,
+//!         }
+//!     }
+//! }
+//!
+//! let mut session = TypingSession::new("Y")
+//!     .unwrap()
+//!     .with_layout(Rc::new(LettersOnly));
+//!
+//! // Uppercase typed with the wrong shift hand ⇒ content correct,
+//! // technique wrong
+//! let (_, result) = session
+//!     .input(Keystroke::with_evidence('Y', ShiftEvidence::Pressed(ShiftKey::Left)))
+//!     .unwrap();
+//! assert_eq!(result, CharacterResult::Correct(Some(FingeringVerdict::Wrong)));
+//!
+//! let stats = session.finalize();
+//! assert_eq!(stats.technique.percentage, 0.0); // one graded keystroke, wrong
+//! assert_eq!(stats.accuracy.raw, 100.0);       // separate axis: accuracy clean
+//! ```
+//!
+//! #### Host contract
+//!
+//! - **Legacy input is never penalized.** `input(Some('a'))` converts via
+//!   `From<Option<char>>` to `ShiftEvidence::NotRecorded`: the verdict is
+//!   always `None` and no technique counter moves.
+//! - **A `Keystroke` makes shift a fact, not silence.**
+//!   `ShiftEvidence::NonePressed` must mean *observed: no shift was down*.
+//!   If your host cannot observe shift state, send plain `input(char)`
+//!   instead — do not fabricate `NonePressed`.
+//! - **Grading is off by absence.** No layout (`with_layout` never called)
+//!   or `ShiftRule::Ignored` for a character ⇒ verdict `None`. A `Some(_)`
+//!   verdict always means the keystroke was graded.
+//! - **Policy knobs are config, rules are host data.** `strict_fingering`
+//!   folds technique errors into accuracy (opt-in); `allow_capslock` treats
+//!   Caps-Lock-style uppercase (recorded shift absence) as correct
+//!   technique. The character→rule tables themselves are yours: implement
+//!   [`KeyboardLayout`](keyboard::KeyboardLayout) on your own type.
+//!
 //! ## Performance Characteristics
 //!
 //! | Operation | Time Complexity | Notes |
@@ -200,6 +265,7 @@
 pub mod buffer;
 pub mod config;
 pub mod input_handler;
+pub mod keyboard;
 pub mod math;
 pub mod render;
 pub mod session;
@@ -228,12 +294,16 @@ type Float = f64;
 /// # Examples
 ///
 /// ```rust
-/// use gladius::State;
+/// use gladius::{State, FingeringVerdict};
 ///
 /// // Priority ordering (Higher states override lower ones)
-/// assert!(State::Wrong > State::Corrected);
-/// assert!(State::Corrected > State::Correct);
-/// assert!(State::Correct > State::None);
+/// assert!(State::Wrong > State::Corrected(None));
+/// assert!(State::Corrected(None) > State::Correct(None));
+/// assert!(State::Correct(None) > State::None);
+///
+/// // Within `Correct`, a misfingered char sorts above a well-fingered one
+/// // (worst technique wins when rolling up to a word)
+/// assert!(State::Correct(Some(FingeringVerdict::Wrong)) > State::Correct(Some(FingeringVerdict::Correct)));
 /// ```
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum State {
@@ -245,10 +315,10 @@ pub enum State {
     // The below are in a specific order to updating words properly
 
     // == Post add ==
-    /// The text is correct
-    Correct,
-    /// The text was corrected
-    Corrected,
+    /// The text is correct, with an optional technique verdict
+    Correct(Option<FingeringVerdict>),
+    /// The text was corrected, with an optional technique verdict
+    Corrected(Option<FingeringVerdict>),
     /// The text is wrong
     Wrong,
 
@@ -259,6 +329,129 @@ pub enum State {
     WasCorrected,
     /// The text was wrong, but has since been deleted or corrected
     WasWrong,
+}
+
+/// Judgment of whether the correct finger (shift side) was used
+///
+/// Produced only for characters that were typed *correctly* (the character
+/// matched). It grades **how** the character was produced (technique),
+/// independently of **whether** it was the right character (accuracy). See
+/// `docs/fingering-plan.md`.
+///
+/// `Correct` sorts below `Wrong` so that, when rolling per-character states
+/// up to a word, a misfingered character wins (worst-technique-colors-the-word)
+/// without affecting the cross-variant ordering that drives accuracy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FingeringVerdict {
+    /// Right shift side (or accepted side) for the character
+    Correct,
+    /// Wrong shift side for the character
+    Wrong,
+}
+
+/// Which physical Shift key was pressed while producing a character
+///
+/// Distinguishing left from right allows grading *technique* (touch-typing
+/// finger assignment), independent of whether the correct *character* was
+/// produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShiftKey {
+    /// The left Shift key
+    Left,
+    /// The right Shift key
+    Right,
+}
+
+/// What the host observed on the Shift keys while a character was typed
+///
+/// The three states matter for technique grading:
+///
+/// * [`NotRecorded`](ShiftEvidence::NotRecorded) - the host cannot (or did
+///   not) observe physical keys; the keystroke is **not graded**
+/// * [`NonePressed`](ShiftEvidence::NonePressed) - observed absence: the
+///   character was typed while no Shift was held; this **is** gradeable
+///   (e.g. typing an uppercase letter with no Shift is a technique error)
+/// * [`Pressed`](ShiftEvidence::Pressed) - observed presence, with the side
+///
+/// `From<Option<char>> for Keystroke` produces `NotRecorded`, so plain
+/// character input is never silently graded as "no shift was pressed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShiftEvidence {
+    /// The host did not record shift state; technique grading is skipped
+    NotRecorded,
+    /// The host recorded that no shift key was held
+    NonePressed,
+    /// The host recorded which shift key was held
+    Pressed(ShiftKey),
+}
+
+/// A single user input event: either a character (with shift evidence) or a deletion
+///
+/// This is the input unit of [`TypingSession::input`]. Hosts that can
+/// observe which physical key was used (e.g. via web `KeyboardEvent.code`
+/// equivalents) construct a `Keystroke` directly; hosts that cannot keep
+/// passing `Option<char>`, which converts via
+/// [`From<Option<char>> for Keystroke`] with [`ShiftEvidence::NotRecorded`].
+///
+/// # Examples
+///
+/// ```rust
+/// use gladius::{Keystroke, ShiftEvidence, ShiftKey};
+///
+/// // Plain character, no technique evidence
+/// let ks = Keystroke::from(Some('a'));
+/// assert_eq!(ks.shift, ShiftEvidence::NotRecorded);
+///
+/// // Observed: 'A' typed using the left shift
+/// let ks = Keystroke::with_evidence('A', ShiftEvidence::Pressed(ShiftKey::Left));
+/// assert_eq!(ks.shift, ShiftEvidence::Pressed(ShiftKey::Left));
+///
+/// // Deletion
+/// let ks = Keystroke::delete();
+/// assert_eq!(ks.char, None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keystroke {
+    /// The character typed, or `None` for a deletion (backspace)
+    pub char: Option<char>,
+    /// What the host observed on the Shift keys
+    pub shift: ShiftEvidence,
+}
+
+impl Keystroke {
+    /// A keystroke for a typed character with explicit shift evidence
+    pub fn with_evidence(char: char, shift: ShiftEvidence) -> Self {
+        Self {
+            char: Some(char),
+            shift,
+        }
+    }
+
+    /// A keystroke for a typed character without shift evidence (not graded)
+    pub fn char(char: char) -> Self {
+        Self {
+            char: Some(char),
+            shift: ShiftEvidence::NotRecorded,
+        }
+    }
+
+    /// A deletion (backspace) keystroke; shift evidence is irrelevant
+    pub fn delete() -> Self {
+        Self {
+            char: None,
+            shift: ShiftEvidence::NotRecorded,
+        }
+    }
+}
+
+impl From<Option<char>> for Keystroke {
+    /// Converts plain character input into a non-evidenced keystroke
+    fn from(char: Option<char>) -> Self {
+        Self {
+            char,
+            shift: ShiftEvidence::NotRecorded,
+        }
+    }
 }
 
 /// Result of processing a character input during typing
@@ -277,12 +470,12 @@ pub enum State {
 /// use gladius::{CharacterResult, State};
 ///
 /// // Typing the correct character first time
-/// let result = CharacterResult::Correct;
+/// let result = CharacterResult::Correct(None);
 ///
 /// // Typing wrong, then deleting and typing correctly
 /// let wrong = CharacterResult::Wrong;
 /// let deleted = CharacterResult::Deleted(State::Wrong);
-/// let corrected = CharacterResult::Corrected;
+/// let corrected = CharacterResult::Corrected(None);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CharacterResult {
@@ -290,10 +483,12 @@ pub enum CharacterResult {
     Deleted(State),
     /// Character was typed incorrectly (doesn't match expected character)
     Wrong,
-    /// Character was typed correctly after being previously wrong (correction)
-    Corrected,
-    /// Character was typed correctly on the first attempt
-    Correct,
+    /// Character was typed correctly after being previously wrong (correction),
+    /// with an optional technique verdict (`None` = not graded)
+    Corrected(Option<FingeringVerdict>),
+    /// Character was typed correctly on the first attempt, with an optional
+    /// technique verdict (`None` = not graded)
+    Correct(Option<FingeringVerdict>),
 }
 
 /// Represents a word in the text with its boundaries and typing state
@@ -310,7 +505,7 @@ pub enum CharacterResult {
 /// let word = Word {
 ///     start: 0,    // First character index
 ///     end: 4,      // Last character index + 1 (exclusive)
-///     state: State::Correct,
+///     state: State::Correct(None),
 /// };
 ///
 /// // Check if a character index is part of this word
@@ -354,7 +549,7 @@ impl Word {
 ///
 /// let char = Character {
 ///     char: 'a',
-///     state: State::Correct,
+///     state: State::Correct(None),
 /// };
 ///
 /// // Unicode characters are fully supported

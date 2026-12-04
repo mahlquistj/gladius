@@ -29,7 +29,7 @@
 //! // Process typing input
 //! let result = session.input(Some('h')).unwrap();
 //! assert_eq!(result.0, 'h');
-//! assert_eq!(result.1, CharacterResult::Correct);
+//! assert_eq!(result.1, CharacterResult::Correct(None));
 //!
 //! // Check progress
 //! println!("Progress: {:.1}%", session.completion_percentage());
@@ -54,13 +54,16 @@
 //! // Results in ["hello", "world this", "is a test"]
 //! ```
 
+use std::rc::Rc;
+
 use crate::buffer::Buffer;
 use crate::config::Configuration;
 use crate::input_handler::InputHandler;
+use crate::keyboard::{Grading, KeyboardLayout};
 use crate::render::{LineContext, LineRenderConfig, RenderingContext, RenderingIterator};
 use crate::statistics::{Statistics, TempStatistics};
 use crate::statistics_tracker::StatisticsTracker;
-use crate::{Character, CharacterResult, Word};
+use crate::{Character, CharacterResult, Keystroke, Word};
 use web_time::Duration;
 
 /// Complete typing session coordinator and state manager
@@ -123,6 +126,12 @@ pub struct TypingSession {
     statistics: StatisticsTracker,
     /// Configuration for measurement intervals and behavior
     config: Configuration,
+    /// Host-provided keyboard layout for technique grading (plan §4 Option 1)
+    ///
+    /// `None` ⇒ technique is never graded (grading is off by absence).
+    /// Held as `Rc` so the session stays `Clone` and the struct stays
+    /// non-generic; intentionally not `Send + Sync` (wasm-oriented).
+    layout: Option<Rc<dyn KeyboardLayout>>,
 }
 
 impl TypingSession {
@@ -164,6 +173,7 @@ impl TypingSession {
             input_handler: InputHandler::new(),
             statistics: StatisticsTracker::new(),
             config: Configuration::default(),
+            layout: None,
         })
     }
 
@@ -181,6 +191,7 @@ impl TypingSession {
     ///
     /// let config = Configuration {
     ///     measurement_interval_seconds: 0.5, // More frequent measurements
+    ///     ..Default::default()
     /// };
     ///
     /// let session = TypingSession::new("hello world")
@@ -189,6 +200,19 @@ impl TypingSession {
     /// ```
     pub fn with_configuration(mut self, config: Configuration) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Set the keyboard layout used for technique grading (builder pattern)
+    ///
+    /// Presence of a layout is the opt-in: without one, no keystroke is
+    /// technique-graded and every verdict is `None` (plan §3 “off by
+    /// absence”). The crate ships **no layouts** — implement
+    /// [`KeyboardLayout`] on a host-owned table and pass it here.
+    ///
+    /// [`KeyboardLayout`]: crate::keyboard::KeyboardLayout
+    pub fn with_layout(mut self, layout: Rc<dyn KeyboardLayout>) -> Self {
+        self.layout = Some(layout);
         self
     }
 
@@ -523,7 +547,11 @@ impl TypingSession {
     ///
     /// # Parameters
     ///
-    /// * `input` - `Some(char)` to type a character, `None` to delete the last character
+    /// * `input` - anything convertible into a [`Keystroke`]: pass `Some(char)`
+    ///   to type a character or `None` to delete the last character (as before),
+    ///   or construct a [`Keystroke`] directly to attach physical shift evidence
+    ///   for technique grading. Plain `Option<char>` input carries
+    ///   [`crate::ShiftEvidence::NotRecorded`] and is never technique-graded.
     ///
     /// # Returns
     ///
@@ -541,6 +569,18 @@ impl TypingSession {
     ///
     /// ```rust
     /// use gladius::session::TypingSession;
+    /// use gladius::{CharacterResult, Keystroke, ShiftEvidence, ShiftKey};
+    ///
+    /// let mut session = TypingSession::new("Hello").unwrap();
+    ///
+    /// // With a Keystroke: observed 'H' typed using the left shift.
+    /// let ks = Keystroke::with_evidence('H', ShiftEvidence::Pressed(ShiftKey::Left));
+    /// let result = session.input(ks).unwrap();
+    /// assert_eq!(result.1, CharacterResult::Correct(None));
+    /// ```
+    ///
+    /// ```rust
+    /// use gladius::session::TypingSession;
     /// use gladius::CharacterResult;
     ///
     /// let mut session = TypingSession::new("hello").unwrap();
@@ -548,7 +588,7 @@ impl TypingSession {
     /// // Type correct character
     /// let result = session.input(Some('h')).unwrap();
     /// assert_eq!(result.0, 'h');
-    /// assert_eq!(result.1, CharacterResult::Correct);
+    /// assert_eq!(result.1, CharacterResult::Correct(None));
     ///
     /// // Type wrong character  
     /// let result = session.input(Some('x')).unwrap();
@@ -563,12 +603,19 @@ impl TypingSession {
     /// // Type correct character (now corrected)
     /// let result = session.input(Some('e')).unwrap();
     /// assert_eq!(result.0, 'e');
-    /// assert_eq!(result.1, CharacterResult::Corrected);
+    /// assert_eq!(result.1, CharacterResult::Corrected(None));
     /// ```
-    pub fn input(&mut self, input: Option<char>) -> Option<(char, CharacterResult)> {
-        let result = self
-            .input_handler
-            .process_input(input, &mut self.text_buffer);
+    pub fn input(&mut self, input: impl Into<Keystroke>) -> Option<(char, CharacterResult)> {
+        let keystroke = input.into();
+        // Build the grading context on the stack (no allocation); `None` when
+        // no layout is configured, which makes every verdict `None`.
+        let grading = self.layout.as_ref().map(|layout| Grading {
+            layout: &**layout,
+            allow_capslock: self.config.allow_capslock,
+        });
+        let result =
+            self.input_handler
+                .process_input(keystroke, &mut self.text_buffer, grading.as_ref());
 
         // Update statistics if we got a result
         if let Some((char, char_result)) = result {
@@ -679,16 +726,16 @@ mod tests {
 
         // Type unicode characters
         let result = text.input(Some('c')).unwrap();
-        assert!(matches!(result.1, CharacterResult::Correct));
+        assert!(matches!(result.1, CharacterResult::Correct(_)));
 
         let result = text.input(Some('a')).unwrap();
-        assert!(matches!(result.1, CharacterResult::Correct));
+        assert!(matches!(result.1, CharacterResult::Correct(_)));
 
         let result = text.input(Some('f')).unwrap();
-        assert!(matches!(result.1, CharacterResult::Correct));
+        assert!(matches!(result.1, CharacterResult::Correct(_)));
 
         let result = text.input(Some('é')).unwrap();
-        assert!(matches!(result.1, CharacterResult::Correct));
+        assert!(matches!(result.1, CharacterResult::Correct(_)));
     }
 
     #[test]
@@ -701,12 +748,12 @@ mod tests {
 
         // Type first character correctly - word should become Correct
         text.input(Some('h')).unwrap();
-        assert_eq!(text.get_word(0).unwrap().state, State::Correct);
+        assert_eq!(text.get_word(0).unwrap().state, State::Correct(None));
         assert_eq!(text.get_word(1).unwrap().state, State::None);
 
         // Type second character correctly - word should remain Correct
         text.input(Some('e')).unwrap();
-        assert_eq!(text.get_word(0).unwrap().state, State::Correct);
+        assert_eq!(text.get_word(0).unwrap().state, State::Correct(None));
 
         // Type third character wrong - word should become Wrong
         text.input(Some('x')).unwrap();
@@ -718,22 +765,22 @@ mod tests {
 
         // Type correct character - word should become Corrected
         text.input(Some('l')).unwrap();
-        assert_eq!(text.get_word(0).unwrap().state, State::Corrected);
+        assert_eq!(text.get_word(0).unwrap().state, State::Corrected(None));
 
         // Continue typing correctly - word should remain Corrected
         text.input(Some('l')).unwrap();
         text.input(Some('o')).unwrap();
-        assert_eq!(text.get_word(0).unwrap().state, State::Corrected);
+        assert_eq!(text.get_word(0).unwrap().state, State::Corrected(None));
 
         // Move to next word - type space correctly
         text.input(Some(' ')).unwrap();
-        assert_eq!(text.get_word(0).unwrap().state, State::Corrected);
+        assert_eq!(text.get_word(0).unwrap().state, State::Corrected(None));
         assert_eq!(text.get_word(1).unwrap().state, State::None);
 
         // Type first character of second word correctly
         text.input(Some('w')).unwrap();
-        assert_eq!(text.get_word(0).unwrap().state, State::Corrected);
-        assert_eq!(text.get_word(1).unwrap().state, State::Correct);
+        assert_eq!(text.get_word(0).unwrap().state, State::Corrected(None));
+        assert_eq!(text.get_word(1).unwrap().state, State::Correct(None));
 
         // Type wrong character in second word
         text.input(Some('x')).unwrap();
@@ -744,13 +791,13 @@ mod tests {
         assert_eq!(text.get_word(1).unwrap().state, State::WasWrong);
 
         text.input(Some('o')).unwrap();
-        assert_eq!(text.get_word(1).unwrap().state, State::Corrected);
+        assert_eq!(text.get_word(1).unwrap().state, State::Corrected(None));
 
         // Type rest of second word correctly
         text.input(Some('r')).unwrap();
         text.input(Some('l')).unwrap();
         text.input(Some('d')).unwrap();
-        assert_eq!(text.get_word(1).unwrap().state, State::Corrected);
+        assert_eq!(text.get_word(1).unwrap().state, State::Corrected(None));
 
         // Test that a Corrected word becomes Wrong when typing a wrong character
         let mut text2 = TypingSession::new("test").unwrap();
@@ -760,7 +807,7 @@ mod tests {
         text2.input(None).unwrap(); // Delete
         text2.input(Some('t')).unwrap(); // Correct (now Corrected)
         text2.input(Some('e')).unwrap(); // Correct
-        assert_eq!(text2.get_word(0).unwrap().state, State::Corrected);
+        assert_eq!(text2.get_word(0).unwrap().state, State::Corrected(None));
 
         // Type wrong character - word should become Wrong (higher priority than Corrected)
         text2.input(Some('x')).unwrap();
@@ -779,7 +826,7 @@ mod tests {
         let rendered: Vec<String> = text.render(|ctx| {
             let state_str = match ctx.character.state {
                 State::None => "none",
-                State::Correct => "correct",
+                State::Correct(_) => "correct",
                 State::Wrong => "wrong",
                 _ => "other",
             };
@@ -1116,5 +1163,142 @@ mod tests {
         // Type space after hello
         spaced.input(Some(' ')).unwrap();
         assert_eq!(spaced.words_typed_count(), 1);
+    }
+
+    #[test]
+    fn test_input_accepts_keystroke() {
+        // input() must behave identically for plain chars and keystrokes:
+        // shift evidence is accepted but not yet graded.
+        let mut with_keystrokes = TypingSession::new("Hello").unwrap();
+        let mut with_input = TypingSession::new("Hello").unwrap();
+
+        with_keystrokes
+            .input(Keystroke::with_evidence(
+                'H',
+                crate::ShiftEvidence::Pressed(crate::ShiftKey::Right),
+            ))
+            .unwrap();
+        with_input.input(Some('H')).unwrap();
+
+        for ch in "ello".chars() {
+            with_keystrokes.input(Keystroke::char(ch)).unwrap();
+            with_input.input(Some(ch)).unwrap();
+        }
+
+        assert!(with_keystrokes.is_fully_typed());
+        assert_eq!(with_keystrokes.input_len(), with_input.input_len());
+        assert_eq!(
+            with_keystrokes.statistics().counters.corrects,
+            with_input.statistics().counters.corrects
+        );
+    }
+
+    #[derive(Debug)]
+    struct ShiftRightForCapsLayout;
+
+    impl crate::keyboard::KeyboardLayout for ShiftRightForCapsLayout {
+        fn shift_rule(&self, ch: char) -> crate::keyboard::ShiftRule {
+            if ch.is_ascii_uppercase() {
+                crate::keyboard::ShiftRule::Graded(crate::keyboard::AllowedShift::ONLY_RIGHT)
+            } else {
+                crate::keyboard::ShiftRule::Graded(crate::keyboard::AllowedShift::ONLY_NONE)
+            }
+        }
+    }
+
+    #[test]
+    fn test_input_keystroke_delete() {
+        let mut session = TypingSession::new("ab").unwrap();
+
+        // Type a wrong char via keystroke, then delete via Keystroke::delete()
+        session.input(Keystroke::char('x')).unwrap();
+        let result = session.input(Keystroke::delete()).unwrap();
+        assert_eq!(result.0, 'x');
+        assert!(matches!(result.1, CharacterResult::Deleted(_)));
+        assert_eq!(session.input_len(), 0);
+
+        // Deleting on empty input yields None, same as input(None)
+        assert!(session.input(Keystroke::delete()).is_none());
+    }
+
+    #[test]
+    fn test_session_layout_grading() {
+        // input() without a layout never grades
+        let mut plain = TypingSession::new("Hello").unwrap();
+        let result = plain
+            .input(Keystroke::with_evidence(
+                'H',
+                crate::ShiftEvidence::Pressed(crate::ShiftKey::Left),
+            ))
+            .unwrap();
+        assert_eq!(result.1, CharacterResult::Correct(None));
+
+        // with_layout(Rc) grades; session stays Clone + Debug
+        let mut session = TypingSession::new("Hello")
+            .unwrap()
+            .with_layout(std::rc::Rc::new(ShiftRightForCapsLayout));
+        let _cloned = session.clone();
+        let _ = format!("{:?}", session); // Debug must work with the Rc layout
+
+        // 'H' typed with the LEFT shift (layout wants RIGHT) → graded Wrong
+        let result = session
+            .input(Keystroke::with_evidence(
+                'H',
+                crate::ShiftEvidence::Pressed(crate::ShiftKey::Left),
+            ))
+            .unwrap();
+        assert_eq!(
+            result.1,
+            CharacterResult::Correct(Some(crate::FingeringVerdict::Wrong))
+        );
+    }
+
+    #[test]
+    fn test_session_technique_end_to_end() {
+        use crate::config::Configuration;
+        use crate::{FingeringVerdict, Keystroke, ShiftEvidence, ShiftKey};
+
+        let keystrokes = [
+            // 'H' with the wrong (left) shift → graded Wrong
+            Keystroke::with_evidence('H', ShiftEvidence::Pressed(ShiftKey::Left)),
+            // 'i' with no shift → graded Correct
+            Keystroke::with_evidence('i', ShiftEvidence::NonePressed),
+        ];
+
+        // Non-strict: technique suffers, accuracy stays clean
+        let mut session = TypingSession::new("Hi")
+            .unwrap()
+            .with_layout(std::rc::Rc::new(ShiftRightForCapsLayout));
+        for ks in keystrokes {
+            session.input(ks).unwrap();
+        }
+        let stats = session.finalize();
+        assert_eq!(stats.counters.fingering_errors, 1);
+        assert_eq!(stats.counters.fingerings, 1);
+        assert_eq!(stats.counters.errors, 0);
+        assert_eq!(stats.technique.percentage, 50.0);
+        assert_eq!(stats.accuracy.raw, 100.0);
+
+        // Strict: the same input additionally lowers accuracy
+        let config = Configuration {
+            strict_fingering: true,
+            ..Default::default()
+        };
+        let mut session = TypingSession::new("Hi")
+            .unwrap()
+            .with_configuration(config)
+            .with_layout(std::rc::Rc::new(ShiftRightForCapsLayout));
+        for ks in keystrokes {
+            session.input(ks).unwrap();
+        }
+        let stats = session.finalize();
+        assert_eq!(stats.counters.fingering_errors, 1);
+        assert_eq!(stats.counters.errors, 1);
+        assert_eq!(stats.technique.percentage, 50.0);
+        assert_eq!(stats.accuracy.raw, 50.0);
+        assert_eq!(
+            stats.input_history[0].result,
+            CharacterResult::Correct(Some(FingeringVerdict::Wrong))
+        );
     }
 }
